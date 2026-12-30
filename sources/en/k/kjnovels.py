@@ -4,6 +4,9 @@ import logging
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import quote_plus, urlparse
 
+from pydantic import HttpUrl
+
+from lncrawl.context import ctx
 from lncrawl.core import Chapter, Novel, PageSoup, SoupTemplate, Volume
 from lncrawl.exceptions import LNException
 
@@ -18,8 +21,7 @@ class KJNovelsCrawler(SoupTemplate):
 
     can_search = True
 
-    search_item_list_selector = 'div.group:has(a[href^="/novel/"] h3)'
-    search_item_title_selector = "h3"
+    search_item_list_selector = 'div.group:has(> a[href^="/novel/"])'
     search_item_url_selector = 'a[href^="/novel/"]'
 
     novel_title_selector = "h1"
@@ -29,12 +31,11 @@ class KJNovelsCrawler(SoupTemplate):
     chapter_body_selector = "article > div"
     locked_selector = 'main a[href^="/login?callbackUrl="]'
 
-    def initialize(self) -> None:
-        promo = 'p:-soup-contains("Join our Discord server")'
-        self.cleaner.bad_css.update({promo, f'p:has(+ {promo}):-soup-contains("~~~")'})
-
     def build_search_url(self, query: str) -> str:
         return f"{self.scraper.origin}search?q={quote_plus(query)}"
+
+    def parse_search_item_title(self, soup: PageSoup) -> str:
+        return soup.select_one("img").get("alt")  # the heading is often streamed outside the card
 
     def parse_search_item_info(self, soup: PageSoup) -> str:
         return soup.select_one("p").text  # the author, which some cards leave out
@@ -66,30 +67,39 @@ class KJNovelsCrawler(SoupTemplate):
             raise LNException("No chapter list on the chapter page")
         chapters: List[Dict[str, Any]] = json.JSONDecoder().raw_decode(rest)[0]
 
+        saved = ctx.novels.find_by_url(novel.url)
+        self._stored = {c.serial: c for c in ctx.chapters.list(novel_id=saved.id)} if saved else {}
+
         # Early-access chapters are for patrons, and only their own page says so: the lists
-        # call them unlocked. Walk back from the newest, because whatever is left out here is
-        # also deleted from the library if it was stored before.
-        total = len(chapters)
-        while chapters:
-            page = self.scraper.get_soup(self._chapter_url(chapters[-1]))
-            if page.select_one(self.chapter_body_selector):
-                break
-            if not page.select_one(self.locked_selector):
-                raise LNException(f"Neither text nor a lock on {chapters[-1]['slug']}")
-            chapters.pop()
-        if not chapters:
-            raise LNException("Every chapter is for patrons only")
-        logger.info(f"Left out {total - len(chapters)} chapters that are for patrons only")
-        return chapters
+        # call them unlocked. Leave them out, from the newest back to a free chapter. A free
+        # notice (5.1) does not end the search, because locked chapters can come before it.
+        for row in reversed(list(chapters)):
+            # What is left out is also deleted from the library, so keep what is stored.
+            stored = self._stored.get(self._chapter_id(row))
+            if not (stored and stored.is_done and stored.url == self._chapter_url(row)):
+                page = self.scraper.get_soup(self._chapter_url(row))
+                if not page.select_one(self.chapter_body_selector):
+                    if not page.select_one(self.locked_selector):
+                        raise LNException(f"Neither text nor a lock on {row['slug']}")
+                    logger.info(f"Left out, for patrons only: {row['slug']}")
+                    chapters.remove(row)
+                    continue
+            if row["number"] % 1 == 0:
+                return chapters
+        raise LNException("Every chapter is for patrons only")
+
+    def _chapter_id(self, row: Dict[str, Any]) -> int:
+        return round(row["number"] * 100)
 
     def _chapter_url(self, row: Dict[str, Any]) -> str:
-        return self.absolute_url(f"{self._novel_path}/{row['slug']}")
+        # In the form that lncrawl stores, to be compared with it.
+        return HttpUrl(self.absolute_url(f"{self._novel_path}/{row['slug']}")).encoded_string()
 
     def parse_chapter_item(self, soup: Dict[str, Any], chapter_id: int) -> Chapter:
         title = soup["title"].strip()
         label = f"Chapter {soup['number']}"
         return Chapter(
-            id=round(soup["number"] * 10),
+            id=self._chapter_id(soup),
             title=label if title in ("", label) else f"{label}: {title}",
             url=self._chapter_url(soup),
         )
@@ -104,7 +114,23 @@ class KJNovelsCrawler(SoupTemplate):
         for chapter, stable_id in zip(novel.chapters, ids):
             chapter.id = stable_id
 
+        # A slug survives renumbering, so another one under a known id means that the stored text
+        # belongs elsewhere. The file has to go too: a chapter that has one is not downloaded.
+        moved = [
+            self._stored[chapter.id]
+            for chapter in novel.chapters
+            if chapter.id in self._stored and self._stored[chapter.id].url != chapter.url
+        ]
+        ctx.chapters.reopen_empty([chapter.id for chapter in moved])
+        for chapter in moved:
+            ctx.files.resolve(chapter.content_file).unlink(True)
+
     def parse_chapter_body(self, soup: PageSoup, chapter: Chapter) -> None:
+        for promo in soup.select('p:-soup-contains("Join our Discord server")'):
+            divider = promo.tag.find_previous_sibling()
+            if divider and divider.get_text(strip=True) == "~~~":
+                divider.extract()
+            promo.tag.extract()
         super().parse_chapter_body(soup, chapter)
         if not chapter.body:
             # An empty body is given up on after three tries, an error is tried again every day.
