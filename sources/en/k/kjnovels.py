@@ -1,7 +1,9 @@
-# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+from collections.abc import Iterable
 import json
 import logging
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any
 from urllib.parse import quote_plus, unquote, urlparse
 
 from lncrawl.context import ctx
@@ -39,8 +41,8 @@ class KJNovelsCrawler(SoupTemplate):
         return soup.select_one("p").text  # the author, which some cards leave out
 
     def select_chapter_tags(
-        self, tag: PageSoup, novel: Novel, volume: Optional[Volume] = None
-    ) -> Iterable[Dict[str, Any]]:
+        self, tag: PageSoup, novel: Novel, volume: Volume | None = None
+    ) -> Iterable[dict[str, Any]]:
         # The novel page lists only the newest chapters and robots.txt disallows the API behind
         # its "show all" button, but every chapter page embeds the complete list.
         self._novel_path = urlparse(novel.url).path.rstrip("/")
@@ -63,7 +65,7 @@ class KJNovelsCrawler(SoupTemplate):
         _, found, rest = payload.partition(CHAPTERS_KEY)
         if not found:
             raise LNException("No chapter list on the chapter page")
-        chapters: List[Dict[str, Any]] = json.JSONDecoder().raw_decode(rest)[0]
+        chapters: list[dict[str, Any]] = json.JSONDecoder().raw_decode(rest)[0]
 
         saved = ctx.novels.find_by_url(novel.url)
         rows = ctx.chapters.list(novel_id=saved.id) if saved else []
@@ -99,13 +101,13 @@ class KJNovelsCrawler(SoupTemplate):
             raise LNException("Every chapter is for patrons only")
         return chapters
 
-    def _chapter_id(self, row: Dict[str, Any]) -> int:
+    def _chapter_id(self, row: dict[str, Any]) -> int:
         return round(row["number"] * 100)
 
-    def _chapter_url(self, row: Dict[str, Any]) -> str:
+    def _chapter_url(self, row: dict[str, Any]) -> str:
         return self.absolute_url(f"{self._novel_path}/{row['slug']}")
 
-    def parse_chapter_item(self, soup: Dict[str, Any], chapter_id: int) -> Chapter:
+    def parse_chapter_item(self, soup: dict[str, Any], chapter_id: int) -> Chapter:
         title = soup["title"].strip()
         label = f"Chapter {soup['number']}"
         return Chapter(
@@ -121,7 +123,7 @@ class KJNovelsCrawler(SoupTemplate):
         if len(set(ids)) != len(ids):
             raise LNException("Two chapters have the same number")
         super().format_novel(novel)
-        for chapter, stable_id in zip(novel.chapters, ids):
+        for chapter, stable_id in zip(novel.chapters, ids):  # noqa: B905 (strict needs Python 3.10)
             chapter.id = stable_id
 
     def parse_chapter_body(self, soup: PageSoup, chapter: Chapter) -> None:
