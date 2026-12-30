@@ -2,9 +2,7 @@
 import json
 import logging
 from typing import Any, Dict, Iterable, List, Optional
-from urllib.parse import quote_plus, urlparse
-
-from pydantic import HttpUrl
+from urllib.parse import quote_plus, unquote, urlparse
 
 from lncrawl.context import ctx
 from lncrawl.core import Chapter, Novel, PageSoup, SoupTemplate, Volume
@@ -68,15 +66,26 @@ class KJNovelsCrawler(SoupTemplate):
         chapters: List[Dict[str, Any]] = json.JSONDecoder().raw_decode(rest)[0]
 
         saved = ctx.novels.find_by_url(novel.url)
-        self._stored = {c.serial: c for c in ctx.chapters.list(novel_id=saved.id)} if saved else {}
+        rows = ctx.chapters.list(novel_id=saved.id) if saved else []
+        stored = {row.serial: row for row in rows if row.is_done}
+
+        # Stored text is matched by id, so after a renumbering it would get the title of another
+        # chapter. Stop before anything is saved: only the owner can decide to download it again.
+        listed = {unquote(row["slug"]): self._chapter_id(row) for row in chapters}
+        for serial, chapter in stored.items():
+            slug = unquote(urlparse(chapter.url).path.rstrip("/").rsplit("/", 1)[-1])
+            if listed.get(slug, serial) != serial:
+                raise LNException(
+                    f"{novel.title} was renumbered: {slug} is stored as chapter {serial / 100:g}"
+                    f" and is now chapter {listed[slug] / 100:g}"
+                )
 
         # Early-access chapters are for patrons, and only their own page says so: the lists
         # call them unlocked. Leave them out, from the newest back to a free chapter. A free
         # notice (5.1) does not end the search, because locked chapters can come before it.
         for row in reversed(list(chapters)):
             # What is left out is also deleted from the library, so keep what is stored.
-            stored = self._stored.get(self._chapter_id(row))
-            if not (stored and stored.is_done and stored.url == self._chapter_url(row)):
+            if self._chapter_id(row) not in stored:
                 page = self.scraper.get_soup(self._chapter_url(row))
                 if not page.select_one(self.chapter_body_selector):
                     if not page.select_one(self.locked_selector):
@@ -85,15 +94,16 @@ class KJNovelsCrawler(SoupTemplate):
                     chapters.remove(row)
                     continue
             if row["number"] % 1 == 0:
-                return chapters
-        raise LNException("Every chapter is for patrons only")
+                break
+        if not chapters:
+            raise LNException("Every chapter is for patrons only")
+        return chapters
 
     def _chapter_id(self, row: Dict[str, Any]) -> int:
         return round(row["number"] * 100)
 
     def _chapter_url(self, row: Dict[str, Any]) -> str:
-        # In the form that lncrawl stores, to be compared with it.
-        return HttpUrl(self.absolute_url(f"{self._novel_path}/{row['slug']}")).encoded_string()
+        return self.absolute_url(f"{self._novel_path}/{row['slug']}")
 
     def parse_chapter_item(self, soup: Dict[str, Any], chapter_id: int) -> Chapter:
         title = soup["title"].strip()
@@ -113,17 +123,6 @@ class KJNovelsCrawler(SoupTemplate):
         super().format_novel(novel)
         for chapter, stable_id in zip(novel.chapters, ids):
             chapter.id = stable_id
-
-        # A slug survives renumbering, so another one under a known id means that the stored text
-        # belongs elsewhere. The file has to go too: a chapter that has one is not downloaded.
-        moved = [
-            self._stored[chapter.id]
-            for chapter in novel.chapters
-            if chapter.id in self._stored and self._stored[chapter.id].url != chapter.url
-        ]
-        ctx.chapters.reopen_empty([chapter.id for chapter in moved])
-        for chapter in moved:
-            ctx.files.resolve(chapter.content_file).unlink(True)
 
     def parse_chapter_body(self, soup: PageSoup, chapter: Chapter) -> None:
         for promo in soup.select('p:-soup-contains("Join our Discord server")'):
